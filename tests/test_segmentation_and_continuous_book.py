@@ -337,6 +337,70 @@ class TestSmartSegmentationAndLargeBookPipeline(unittest.TestCase):
             ],
         )
 
+    def test_07_clean_pdf_whole_chapters_and_script_batch_continuity(self):
+        from book_loader import clean_pdf_page_text, _extract_whole_chapters_from_pdf_pages
+        from script_engine import generate_narration_script
+
+        pages = [
+            (1, "Sixth Edition\nCopyright 2023 Creative Commons"),
+            (2, "Contents\n1 BASIC AC THEORY 1\n1.1 What is AC? . . . . . . . . 1\n2 COMPLEX NUMBERS 27"),
+            (3, "Chapter 1\nBASIC AC THEORY\nContents\n1.1 What is AC? . . . . . . . 1\n1.2 Waveforms . . . . . . . 6"),
+            (4, "2 CHAPTER 1. BASIC AC THEORY\n1.1 What is AC?\nAlternating current reverses direction periodically.\n" + ("More explanation about AC current. " * 20) + "\n1.9 Contributors\nJohn Doe"),
+            (5, "Chapter 2\nCOMPLEX NUMBERS\nContents\n2.1 Intro . . . . . . . . . 27\nBibliography"),
+            (6, "2.1. INTRO 28\nComplex numbers represent phase and magnitude.\n" + ("Detailed complex math explanation. " * 20)),
+            (7, "Appendix A-1\nABOUT THIS BOOK\nLicense details here."),
+        ]
+        chs = _extract_whole_chapters_from_pdf_pages(pages)
+        self.assertIsNotNone(chs)
+        self.assertEqual(len(chs), 2)
+        self.assertEqual(chs[0]["chapter_number"], 1)
+        self.assertEqual(chs[1]["chapter_number"], 2)
+        self.assertIn("BASIC AC THEORY", chs[0]["title"])
+        self.assertIn("COMPLEX NUMBERS", chs[1]["title"])
+        # אין תוכן עניינים, כותרות רצות, מספרי סעיף יבשים, Contributors או Appendix
+        for ch in chs:
+            self.assertNotIn("Contents", ch["text"])
+            self.assertNotIn("CHAPTER 1.", ch["text"])
+            self.assertNotIn("John Doe", ch["text"])
+            self.assertNotIn("License details", ch["text"])
+            self.assertNotIn(". . . .", ch["text"])
+            self.assertNotIn("1.1 What is AC?", ch["text"])
+        self.assertIn("What is AC?", chs[0]["text"])
+        self.assertEqual(clean_pdf_page_text("4 CHAPTER 1. FOO\n1.2. BAR 5\nReal sentence here.\n42"), "Real sentence here.")
+
+        # בדיקת רציפות מתגלגלת בין אצוות בתוך אותו פרק (batch 2 מקבל הקשר מ-batch 1)
+        captured_prompts = []
+
+        def _fake_chat(**kw):
+            captured_prompts.append(kw["user_prompt"])
+            uids = []
+            for ln in kw["user_prompt"].splitlines():
+                if ln.startswith("[u"):
+                    uids.append(ln.split("]")[0][1:])
+            return json.dumps({
+                "title": "תסריט רציף",
+                "lines": [
+                    {"unitId": u, "speakerRole": "teacher", "style": "רגוע", "text": f"הסבר על {u}"}
+                    for u in uids
+                ],
+            }, ensure_ascii=False)
+
+        text = ". ".join(f"Sentence number {i} about AC circuits" for i in range(1, 9)) + "."
+        res = generate_narration_script(
+            text=text,
+            mode="educational",
+            book_title="AC",
+            settings={"active_provider": "gemini", "providers": {"gemini": {"model": "test", "api_key": "k"}}},
+            chat_fn=_fake_chat,
+            units_per_batch=4,
+            max_chars_per_batch=10000,
+        )
+        self.assertEqual(len(captured_prompts), 2)
+        self.assertNotIn("המשך ישיר בתוך אותו פרק", captured_prompts[0])
+        self.assertIn("המשך ישיר בתוך אותו פרק", captured_prompts[1])
+        self.assertIn("הסבר על u4", captured_prompts[1])
+        self.assertTrue(res["is_complete"])
+
 
 @unittest.skipUnless(HAS_PYQT6, "PyQt6 not installed")
 class TestContinuousPlaybackAndSegmentationUI(unittest.TestCase):

@@ -34,6 +34,14 @@ SEGMENT_PRESETS: Dict[str, Dict[str, Any]] = {
         "min_chars": 2000,
         "pages_per_chunk": 12,
     },
+    "full_chapters": {
+        "label": "פרקים שלמים ומלאים (פרק אחד מלא לקובץ, ללא תוכן עניינים וכותרות עמוד)",
+        "max_chars": 250000,
+        "min_chars": 4000,
+        "pages_per_chunk": 500,
+        "whole_chapters": True,
+        "clean_pdf_noise": True,
+    },
 }
 
 _MAJOR_HEADING_RE = re.compile(
@@ -387,18 +395,241 @@ def _chapters_from_full_text(
     )
 
 
+_RUNNING_CHAPTER_HDR_RE = re.compile(
+    r"^\d{1,4}\s+CHAPTER\s+\d+\.?\s+.+$",
+    re.IGNORECASE,
+)
+_RUNNING_SECTION_HDR_RE = re.compile(
+    r"^\d+\.\d+(?:\.\d+)?\.?\s+[A-Z0-9\s\?\(\)\-\–\,\:\'\"/\.&]{2,}\s+\d{1,4}\s*$",
+)
+_RUNNING_CONTENTS_HDR_RE = re.compile(
+    r"^(?:CONTENTS\s+[ivxlcdm\d]+|[ivxlcdm\d]+\s+CONTENTS)$",
+    re.IGNORECASE,
+)
+_TOC_DOT_LEADER_RE = re.compile(r"(?:\.\s*){3,}\s*\d+\s*$")
+_STANDALONE_PAGE_NUM_RE = re.compile(r"^(?:\d{1,4}|[ivxlcdm]{1,6})$", re.IGNORECASE)
+_SECTION_NUM_PREFIX_RE = re.compile(r"^(\d+\.\d+(?:\.\d+)?)\.?\s+(?=[A-Z\u0590-\u05FF])")
+_CHAPTER_START_RE = re.compile(r"^Chapter\s+(\d+)\s*$", re.IGNORECASE)
+_BACKMATTER_START_RE = re.compile(
+    r"^(?:Appendix\s+A-\d+|Index|GNU\s+Free\s+Documentation\s+License|Creative\s+Commons)\b",
+    re.IGNORECASE,
+)
+_CHAPTER_TAIL_BOILERPLATE_RE = re.compile(
+    r"^(?:(?:\d+\.\d+\s+)?Contributors|Bibliography)\s*$",
+    re.IGNORECASE,
+)
+
+
+def clean_pdf_page_text(
+    raw_text: str,
+    *,
+    strip_toc: bool = True,
+    strip_running_headers: bool = True,
+    strip_section_numbers: bool = True,
+) -> str:
+    """
+    מנקה עמוד PDF מרעשים לא רלוונטיים להקראה:
+    - כותרות רצות בראש/תחתית עמוד ('4 CHAPTER 1. BASIC AC THEORY', '1.1. WHAT IS... 3') ומספרי עמוד בודדים
+    - שורות תוכן עניינים ('Contents', נקודות מובילות '... 12', כותרות TOC עם מספרי עמודים)
+    - קידומות מספור סעיפים יבשות ('1.1 What is...' -> 'What is...') וצירוף מילים שנחתכו במקף בסוף שורה
+    """
+    if not raw_text:
+        return ""
+    lines = [ln.rstrip() for ln in raw_text.splitlines()]
+    cleaned: List[str] = []
+    in_toc_block = False
+
+    # איתור אינדקס השורה הלא-ריקה הראשונה והאחרונה בעמוד (לזיהוי בטוח של כותרת/מספר עמוד רץ)
+    non_empty_indices = [i for i, ln in enumerate(lines) if ln.strip()]
+    first_ne = non_empty_indices[0] if non_empty_indices else -1
+    last_ne = non_empty_indices[-1] if non_empty_indices else -1
+
+    for idx, raw_ln in enumerate(lines):
+        s = raw_ln.strip()
+        if not s:
+            if cleaned and cleaned[-1] != "":
+                cleaned.append("")
+            continue
+
+        if strip_running_headers:
+            if _RUNNING_CHAPTER_HDR_RE.match(s):
+                continue
+            if _RUNNING_SECTION_HDR_RE.match(s):
+                continue
+            if _RUNNING_CONTENTS_HDR_RE.match(s):
+                in_toc_block = True
+                continue
+            if idx in (first_ne, last_ne) and _STANDALONE_PAGE_NUM_RE.match(s):
+                continue
+
+        if strip_toc:
+            if re.match(r"^(?:Contents|Table\s+of\s+Contents|תוכן\s+עניינים)\s*$", s, re.IGNORECASE):
+                in_toc_block = True
+                continue
+            if _TOC_DOT_LEADER_RE.search(s):
+                in_toc_block = True
+                continue
+            if in_toc_block:
+                # בתוך בלוק תוכן עניינים: מדלגים על שורות סעיף/פרק שמסתיימות במספר עמוד (כגון "1 BASIC AC THEORY 1")
+                if re.match(r"^(?:\d+(?:\.\d+)*\s+.+\s+\d+|.+\s+\d{1,4})$", s) and len(s) <= 95:
+                    continue
+                # אם הגענו לפסקה רגילה — יצאנו מבלוק תוכן העניינים
+                in_toc_block = False
+
+        if strip_section_numbers:
+            if _CHAPTER_START_RE.match(s):
+                continue
+            # הסרת מספר סעיף יבש בתחילת כותרת ('1.1 What is AC?' -> 'What is AC?') בלי לפגוע במספרים בתוך משפטים
+            if len(s) <= 110 and not s.endswith(","):
+                s = _SECTION_NUM_PREFIX_RE.sub("", s)
+
+        cleaned.append(s)
+
+    joined = "\n".join(cleaned)
+    # תיקון מילים שנשברו עם מקף בסוף שורה ב-PDF (למשל "gen-\nerator" -> "generator")
+    joined = re.sub(r"([A-Za-z]{2,})-\n([a-z]{2,})", r"\1\2", joined)
+    joined = re.sub(r"\n{3,}", "\n\n", joined)
+    return joined.strip()
+
+
+def _strip_chapter_tail_boilerplate(chapter_text: str) -> str:
+    """מסיר סעיפי Contributors ו-Bibliography בסוף פרק (שאינם תוכן לימודי להקראה)."""
+    lines = chapter_text.splitlines()
+    for idx in range(len(lines) - 1, max(-1, int(len(lines) * 0.55) - 1), -1):
+        s = lines[idx].strip()
+        if _CHAPTER_TAIL_BOILERPLATE_RE.match(s):
+            # בודק שהחיתוך לא משאיר פרק ריק
+            kept = "\n".join(lines[:idx]).strip()
+            if len(kept) >= 400:
+                lines = lines[:idx]
+    return "\n".join(lines).strip()
+
+
+def _extract_whole_chapters_from_pdf_pages(
+    pages_raw: List[Tuple[int, str]],
+) -> Optional[List[Dict[str, Any]]]:
+    """
+    מזהה פרקי ספר מלאים (Chapter 1, Chapter 2, ...) מתוך עמודי ה-PDF:
+    - מדלג אוטומטית על הקדמות טכניות/זכויות יוצרים/תוכן עניינים ראשי לפני פרק 1
+    - מדלג על נספחי רישיון/תורמים/אינדקס בסוף הספר
+    - מנקה כל עמוד מכותרות רצות, מספרי עמודים, תוכן עניינים פנימי של הפרק ורשימות Contributors
+    - מחזיר פרק אחד שלם ורציף לכל פרק אמיתי בספר (ללא חלוקה מלאכותית באמצע עמוד/נושא)
+    """
+    chapter_starts: List[Tuple[int, int, int, str]] = []  # (list_idx, page_num, ch_num, title)
+    backmatter_list_idx: Optional[int] = None
+
+    for list_idx, (page_num, raw_txt) in enumerate(pages_raw):
+        non_empty = [ln.strip() for ln in (raw_txt or "").splitlines() if ln.strip()]
+        top_lines = non_empty[:5]
+        matched_ch = False
+        for i, ln in enumerate(top_lines):
+            m = _CHAPTER_START_RE.match(ln)
+            if m:
+                ch_num = int(m.group(1))
+                # איסוף שורות כותרת הפרק שמתחת ל-"Chapter N" ועד "Contents" או תחילת הטקסט
+                title_parts: List[str] = []
+                for nxt in non_empty[i + 1 : i + 5]:
+                    if re.match(r"^(?:Contents|Table\s+of\s+Contents)\s*$", nxt, re.IGNORECASE):
+                        break
+                    if _TOC_DOT_LEADER_RE.search(nxt) or re.match(r"^\d+\.\d+\s+", nxt):
+                        break
+                    if len(nxt) > 75:
+                        break
+                    title_parts.append(nxt)
+                ch_title = re.sub(r"\s+", " ", " ".join(title_parts)).strip()
+                chapter_starts.append((list_idx, page_num, ch_num, ch_title))
+                matched_ch = True
+                break
+        if matched_ch:
+            continue
+
+    if len(chapter_starts) < 2:
+        return None
+
+    # זיהוי תחילת חומר סיום לא-לימודי (Appendix A-1..A-3 / Index / License) רק אחרי הפרק האחרון
+    last_ch_start_idx = chapter_starts[-1][0]
+    for list_idx in range(last_ch_start_idx + 1, len(pages_raw)):
+        _, raw_txt = pages_raw[list_idx]
+        top_lines = [ln.strip() for ln in (raw_txt or "").splitlines() if ln.strip()][:3]
+        if any(_BACKMATTER_START_RE.match(ln) for ln in top_lines):
+            backmatter_list_idx = list_idx
+            break
+
+    end_bound = backmatter_list_idx if backmatter_list_idx is not None else len(pages_raw)
+    whole_chapters: List[Dict[str, Any]] = []
+
+    for ci, (start_idx, start_p, ch_num, ch_subtitle) in enumerate(chapter_starts):
+        next_idx = chapter_starts[ci + 1][0] if ci + 1 < len(chapter_starts) else end_bound
+        if next_idx <= start_idx:
+            continue
+        slice_pages = pages_raw[start_idx:next_idx]
+        end_p = slice_pages[-1][0]
+
+        cleaned_pages: List[str] = []
+        for p_offset, (_, raw_txt) in enumerate(slice_pages):
+            txt_to_clean = raw_txt
+            if p_offset == 0:
+                # בעמוד הפתיחה של הפרק — מסירים את שורות "Chapter N" ושורות הכותרת העליונות (כבר ב-title)
+                p_lines = raw_txt.splitlines()
+                trimmed_lines: List[str] = []
+                skip_title_budget = 3 if ch_subtitle else 1
+                seen_ch_hdr = False
+                for pl in p_lines:
+                    s = pl.strip()
+                    if not seen_ch_hdr and _CHAPTER_START_RE.match(s):
+                        seen_ch_hdr = True
+                        continue
+                    if seen_ch_hdr and skip_title_budget > 0 and s:
+                        if ch_subtitle and s in ch_subtitle:
+                            skip_title_budget -= 1
+                            continue
+                        skip_title_budget = 0
+                    trimmed_lines.append(pl)
+                txt_to_clean = "\n".join(trimmed_lines)
+
+            c_txt = clean_pdf_page_text(
+                txt_to_clean,
+                strip_toc=True,
+                strip_running_headers=True,
+                strip_section_numbers=True,
+            )
+            if c_txt:
+                cleaned_pages.append(c_txt)
+
+        full_ch_text = _strip_chapter_tail_boilerplate("\n\n".join(cleaned_pages))
+        if not full_ch_text:
+            continue
+
+        display_title = f"פרק {ch_num:02d} - {ch_subtitle}" if ch_subtitle else f"פרק {ch_num:02d}"
+        whole_chapters.append(
+            {
+                "title": display_title[:90],
+                "chapter_number": ch_num,
+                "chapter_subtitle": ch_subtitle,
+                "start_page": start_p,
+                "end_page": end_p,
+                "text": full_ch_text,
+            }
+        )
+
+    return whole_chapters if len(whole_chapters) >= 2 else None
+
+
 def _load_pdf_safe(
     file_path: str,
     progress_cb: Optional[Callable[[str], None]] = None,
     max_chars: int = DEFAULT_SEGMENT_CHARS,
     min_chars: int = 1000,
     pages_per_chunk: int = PAGES_PER_CHUNK,
+    whole_chapters: bool = False,
+    clean_pdf_noise: bool = False,
 ) -> Dict[str, Any]:
     """
     קורא קובץ PDF בצורה עמידה לספרים גדולים:
     - מגדיל גבול רקורסיה עבור PDF עמוקים
     - מתעד במדויק כל עמוד שלא ניתן לחלץ או שדורש OCR (ללא דילוג שקט!)
-    - מחלק למקטעים חכמים לפי כותרות/פסקאות/גודל רצוי תוך תיוג טווח העמודים
+    - במצב `whole_chapters=True`: שומר פרקים שלמים ומלאים, מנקה תוכן עניינים/כותרות עמוד רצות/נספחי רישיון
+    - במצב מקטעים רגיל: מחלק למקטעים חכמים לפי כותרות/פסקאות/גודל רצוי תוך תיוג טווח העמודים
     """
     import PyPDF2
 
@@ -406,7 +637,7 @@ def _load_pdf_safe(
     if old_limit < 5000:
         sys.setrecursionlimit(5000)
 
-    chapters: List[Dict[str, str]] = []
+    chapters: List[Dict[str, Any]] = []
     empty_or_ocr_pages: List[int] = []
     failed_pages: List[Dict[str, Any]] = []
     extracted_pages: List[int] = []
@@ -419,7 +650,13 @@ def _load_pdf_safe(
             return
         start_p = buf_pages[0][0]
         end_p = buf_pages[-1][0]
-        combined = "\n\n".join(txt for _, txt in buf_pages)
+        if clean_pdf_noise:
+            cleaned_buf = [clean_pdf_page_text(txt) for _, txt in buf_pages]
+            combined = "\n\n".join(t for t in cleaned_buf if t)
+        else:
+            combined = "\n\n".join(txt for _, txt in buf_pages)
+        if not combined.strip():
+            return
         page_lbl = f"עמוד {start_p}" if start_p == end_p else f"עמודים {start_p}–{end_p}"
         segs = segment_text_smartly(
             combined,
@@ -447,6 +684,7 @@ def _load_pdf_safe(
                 raise RuntimeError("קובץ ה-PDF אינו מכיל עמודים.")
 
             chunk_pages: List[Tuple[int, str]] = []
+            all_pages_raw: List[Tuple[int, str]] = []
 
             for idx in range(total_pages):
                 page_num = idx + 1
@@ -462,19 +700,31 @@ def _load_pdf_safe(
 
                 if page_txt:
                     extracted_pages.append(page_num)
-                    chunk_pages.append((page_num, page_txt))
+                    if whole_chapters:
+                        all_pages_raw.append((page_num, page_txt))
+                    else:
+                        chunk_pages.append((page_num, page_txt))
                 elif not any(fp["page"] == page_num for fp in failed_pages):
                     empty_or_ocr_pages.append(page_num)
 
-                current_chars = sum(len(t) for _, t in chunk_pages)
-                reached_flush = (
-                    (len(chunk_pages) >= max(4, pages_per_chunk))
-                    or current_chars >= flush_chars
-                    or page_num == total_pages
-                )
-                if reached_flush and chunk_pages:
-                    _flush_page_buffer(chunk_pages)
-                    chunk_pages = []
+                if not whole_chapters:
+                    current_chars = sum(len(t) for _, t in chunk_pages)
+                    reached_flush = (
+                        (len(chunk_pages) >= max(4, pages_per_chunk))
+                        or current_chars >= flush_chars
+                        or page_num == total_pages
+                    )
+                    if reached_flush and chunk_pages:
+                        _flush_page_buffer(chunk_pages)
+                        chunk_pages = []
+
+            if whole_chapters and all_pages_raw:
+                detected = _extract_whole_chapters_from_pdf_pages(all_pages_raw)
+                if detected:
+                    chapters = detected
+                else:
+                    # אם אין ב-PDF כותרות Chapter מסודרות — ננקה רעשי PDF ונפצל בגבולות נושאיים גדולים
+                    _flush_page_buffer(all_pages_raw)
 
             if len(extracted_pages) == 0:
                 chapters = [{
@@ -575,6 +825,8 @@ def load_file_content(
     eff_max = max(600, int(max_chars or preset_cfg["max_chars"]))
     eff_min = int(preset_cfg["min_chars"])
     eff_pages = int(preset_cfg["pages_per_chunk"])
+    eff_whole = bool(preset_cfg.get("whole_chapters", False)) and (max_chars is None)
+    eff_clean = bool(preset_cfg.get("clean_pdf_noise", False))
 
     ext = os.path.splitext(file_path)[1].lower()
     base_name = os.path.splitext(os.path.basename(file_path))[0]
@@ -604,6 +856,8 @@ def load_file_content(
             max_chars=eff_max,
             min_chars=eff_min,
             pages_per_chunk=eff_pages,
+            whole_chapters=eff_whole,
+            clean_pdf_noise=eff_clean,
         )
         chapters = pdf_res["chapters"]
         pdf_coverage = pdf_res["pdf_coverage"]

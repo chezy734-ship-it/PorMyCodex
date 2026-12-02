@@ -1599,12 +1599,15 @@ class SegmentBookDialog(QDialog):
         self.radio_compact = QRadioButton(SEGMENT_PRESETS["compact"]["label"])
         self.radio_balanced = QRadioButton(SEGMENT_PRESETS["balanced"]["label"])
         self.radio_chapter = QRadioButton(SEGMENT_PRESETS["chapter"]["label"])
+        self.radio_full_chapters = QRadioButton(SEGMENT_PRESETS["full_chapters"]["label"])
         self.radio_custom = QRadioButton("מותאם אישית (מספר תווים מרבי למקטע):")
 
         if cur_preset == "compact":
             self.radio_compact.setChecked(True)
         elif cur_preset == "chapter":
             self.radio_chapter.setChecked(True)
+        elif cur_preset == "full_chapters":
+            self.radio_full_chapters.setChecked(True)
         elif cur_preset == "custom":
             self.radio_custom.setChecked(True)
         else:
@@ -1613,6 +1616,7 @@ class SegmentBookDialog(QDialog):
         m_lay.addWidget(self.radio_compact)
         m_lay.addWidget(self.radio_balanced)
         m_lay.addWidget(self.radio_chapter)
+        m_lay.addWidget(self.radio_full_chapters)
         m_lay.addWidget(self.radio_custom)
 
         custom_row = QHBoxLayout()
@@ -1634,7 +1638,7 @@ class SegmentBookDialog(QDialog):
         self.lbl_preview.setStyleSheet("color: #34d399; font-size: 12px;")
         layout.addWidget(self.lbl_preview)
 
-        for rb in (self.radio_compact, self.radio_balanced, self.radio_chapter, self.radio_custom):
+        for rb in (self.radio_compact, self.radio_balanced, self.radio_chapter, self.radio_full_chapters, self.radio_custom):
             rb.toggled.connect(self._update_preview)
         self.spin_chars.valueChanged.connect(self._update_preview)
         self._update_preview()
@@ -1667,6 +1671,8 @@ class SegmentBookDialog(QDialog):
             return {"preset": "compact", "max_chars": None}
         if self.radio_chapter.isChecked():
             return {"preset": "chapter", "max_chars": None}
+        if self.radio_full_chapters.isChecked():
+            return {"preset": "full_chapters", "max_chars": None}
         if self.radio_custom.isChecked():
             return {"preset": "custom", "max_chars": int(self.spin_chars.value())}
         return {"preset": "balanced", "max_chars": None}
